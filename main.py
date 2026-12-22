@@ -1,5 +1,6 @@
 import os
 import sys
+import json
 import requests
 from dotenv import load_dotenv
 
@@ -44,7 +45,8 @@ def main() -> None:
                         "page": "1"
                     },
                     api_key=API_KEY)
-    print(call)
+    for i in call.json().get("results"):
+        print(i["title"])
 
 
 if __name__ == "__main__":
