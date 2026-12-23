@@ -148,34 +148,53 @@ def get_movie_ids(d: date):
     return json_path
 
 
-# def tmdb_api_call(client: httpx.Client, url_path: str, params: dict | None = None):
-#     return client.get(url_path, params={**(params or {})})
-
 def fetch_movie(client: httpx.Client, id: int):
-    try:
-        r = client.get(f"movie/{id}")
-        r.raise_for_status()
-    except 
+    r = client.get(f"movie/{id}")
+    r.raise_for_status()
     return r.json()
 
 
-def build_movie_dataset(d: date):
+def build_movie_dataset(client: httpx.Client, d: date):
     ds = Path("data/movies.csv")
+    fields = ["id", "title", "genres", "release_year",
+              "vote_avg", "vote_count", "budget", "revenue"]
     all_ids = set()
     with open(get_movie_ids(d), "r", encoding="UTF-8") as f:
         for i in f:
             all_ids.add(int(json.loads(i)["id"]))
-    with open(ds, "r", encoding="UTF-8") as f:
-        reader = csv.DictReader(f)
-        saved = {row["id"] for row in reader}
 
-    ids = all_ids - saved
+    if ds.exists():
+        with open(ds, "r", encoding="UTF-8") as f:
+            reader = csv.DictReader(f)
+            saved = {row["id"] for row in reader}
 
-    with open(ds, "w", encoding="UTF-8") as f:
-        csvwriter = csv.writer(f)
-        csvwriter.writerow(["id", "title", "genres", "release_year",
-                           "vote_avg", "vote_count", "budget", "revenue"])
+        ids = all_ids - saved
+    else:
+        ids = all_ids
 
+    def transform(response: dict):
+        return {
+            "id": response["id"],
+            "title": response["original_title"],
+            "genres": "|".join([genre["name"] for genre in response["genres"]]),
+            "release_year": response["release_date"][:4],
+            "vote_avg": response["vote_average"],
+            "vote_count": response["vote_count"],
+            "budget": response["budget"] if response["budget"] > 0 else None,
+            "revenue": response["revenue"] if response["revenue"] > 0 else None,
+        }
+
+    write_header = not ds.exists() or ds.stat().st_size == 0
+
+    with open(ds, "a", encoding="UTF-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if write_header:
+            writer.writeheader()
+
+        for id in tuple(ids)[:20]:
+            writer.writerow(transform(fetch_movie(client, id)))
+
+    return ds
 
 
 def main() -> None:
@@ -183,6 +202,11 @@ def main() -> None:
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
+
+    print(build_movie_dataset(d=current_date, client=tmdb_client))
+
+    tmdb_client.close()
+    fred_client.close()
 
 
 if __name__ == "__main__":
