@@ -173,15 +173,23 @@ def build_movie_dataset(client: httpx.Client, d: date):
         ids = all_ids
 
     def transform(response: dict):
+        cpi_coef_dict = get_cpi_coef_dict(client, d)
+        release_date = response.get("release_date") or ""
+        if len(release_date) < 4:
+            return None
+        release_year = int(release_date[:4])
+        if release_year > d.year - 1:
+            return None
+
         return {
             "id": response["id"],
             "title": response["original_title"],
             "genres": "|".join([genre["name"] for genre in response["genres"]]),
-            "release_year": response["release_date"][:4],
+            "release_year": release_year,
             "vote_avg": response["vote_average"],
             "vote_count": response["vote_count"],
-            "budget": response["budget"] if response["budget"] > 0 else None,
-            "revenue": response["revenue"] if response["revenue"] > 0 else None,
+            "budget": round(response["budget"] * cpi_coef_dict[release_year]) if response["budget"] > 0 else None,
+            "revenue": round(response["revenue"] * cpi_coef_dict[release_year]) if response["revenue"] > 0 else None,
         }
 
     write_header = not ds.exists() or ds.stat().st_size == 0
@@ -192,7 +200,12 @@ def build_movie_dataset(client: httpx.Client, d: date):
             writer.writeheader()
 
         for id in tuple(ids)[:20]:
-            writer.writerow(transform(fetch_movie(client, id)))
+            transformed = transform(fetch_movie(client, id))
+            if transformed is None:
+                continue
+
+            writer.writerow(transformed)
+            print(f"[{transformed['title']}] saved")
 
     return ds
 
