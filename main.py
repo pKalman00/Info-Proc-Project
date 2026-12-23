@@ -166,19 +166,20 @@ def build_movie_dataset(client: httpx.Client, d: date):
     if ds.exists():
         with open(ds, "r", encoding="UTF-8") as f:
             reader = csv.DictReader(f)
-            saved = {row["id"] for row in reader}
+            saved = {int(row["id"]) for row in reader}
 
         ids = all_ids - saved
     else:
         ids = all_ids
 
+    cpi_coef_dict = get_cpi_coef_dict(client, d)
+
     def transform(response: dict):
-        cpi_coef_dict = get_cpi_coef_dict(client, d)
         release_date = response.get("release_date") or ""
         if len(release_date) < 4:
             return None
         release_year = int(release_date[:4])
-        if release_year > d.year - 1:
+        if release_year > d.year - 1 or release_year < 1913:
             return None
 
         return {
