@@ -15,7 +15,7 @@ def init():
     load_dotenv()
     Path("data").mkdir(exist_ok=True)
 
-    tmdb_client = httpx.AsyncClient(
+    tmdb_client = httpx.Client(
         base_url="https://api.themoviedb.org/3",
         params={"api_key": load_tmdb_key()},
         timeout=10
@@ -50,8 +50,8 @@ def load_fred_key():
     return key
 
 
-def tmdb_api_call(client: httpx.AsyncClient, url_path: str, params: dict | None = None):
-    return client.get(url_path, params={**(params or {})})
+# def tmdb_api_call(client: httpx.Client, url_path: str, params: dict | None = None):
+#     return client.get(url_path, params={**(params or {})})
 
 
 def fred_api_call(client: httpx.Client, series_id: str, aggregation_method: str):
@@ -145,13 +145,44 @@ def get_movie_ids(d: date):
 
     tmp_path.replace(json_path)
 
+    return json_path
+
+
+# def tmdb_api_call(client: httpx.Client, url_path: str, params: dict | None = None):
+#     return client.get(url_path, params={**(params or {})})
+
+def fetch_movie(client: httpx.Client, id: int):
+    try:
+        r = client.get(f"movie/{id}")
+        r.raise_for_status()
+    except 
+    return r.json()
+
+
+def build_movie_dataset(d: date):
+    ds = Path("data/movies.csv")
+    all_ids = set()
+    with open(get_movie_ids(d), "r", encoding="UTF-8") as f:
+        for i in f:
+            all_ids.add(int(json.loads(i)["id"]))
+    with open(ds, "r", encoding="UTF-8") as f:
+        reader = csv.DictReader(f)
+        saved = {row["id"] for row in reader}
+
+    ids = all_ids - saved
+
+    with open(ds, "w", encoding="UTF-8") as f:
+        csvwriter = csv.writer(f)
+        csvwriter.writerow(["id", "title", "genres", "release_year",
+                           "vote_avg", "vote_count", "budget", "revenue"])
+
+
 
 def main() -> None:
     tmdb_client, fred_client = init()
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
-    print(get_cpi_coef_dict(fred_client, current_date))
 
 
 if __name__ == "__main__":
