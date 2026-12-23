@@ -11,9 +11,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
-def load_tmdb_key():
+def init():
     load_dotenv()
+    Path("data").mkdir(exist_ok=True)
 
+
+def load_tmdb_key():
     try:
         key = os.environ["TMDB_API_KEY"]
     except KeyError:
@@ -24,8 +27,6 @@ def load_tmdb_key():
 
 
 def load_fred_key():
-    load_dotenv()
-
     try:
         key = os.environ["FRED_API_KEY"]
     except KeyError:
@@ -152,6 +153,7 @@ def get_movie_ids(d: date):
 
 
 def main() -> None:
+    init()
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
