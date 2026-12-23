@@ -133,7 +133,8 @@ def get_movie_ids(d: date):
         url = f"https://files.tmdb.org/p/exports/movie_ids_{d.strftime('%m_%d_%Y')}.json.gz"
         dldc(url)
 
-    # Remove entries which aren't movies
+    # Remove entries which aren't movies or likely wouldn't provide useful
+    # information to the dataset
     def keep(line: str):
         line = json.loads(line)
         is_movie = not line["video"]
