@@ -2,7 +2,11 @@ import os
 import csv
 import sys
 import json
+import gzip
 import requests
+import urllib.request
+from datetime import date
+from pathlib import Path
 from dotenv import load_dotenv
 
 
@@ -63,7 +67,7 @@ def fred_api_call(series_id: str, aggregation_method: str, api_key: str):
     return result
 
 
-def build_cpi_dict(api_key: str):
+def build_cpi_dict(api_key: str, d: date):
     call = fred_api_call(series_id="CPIAUCNS",
                          aggregation_method="avg", api_key=api_key)
     try:
@@ -75,6 +79,8 @@ def build_cpi_dict(api_key: str):
     cpi = {}
     for i in observations:
         year = int(i["date"][:4])
+        if year >= d.year:
+            continue
         try:
             value = float(i["value"])
         except ValueError:
@@ -85,12 +91,16 @@ def build_cpi_dict(api_key: str):
     return cpi
 
 
-def get_cpi_coef_dict():
-    cpi_cache = "cpi_cache.csv"
+def get_cpi_coef_dict(d: date):
+    cpi_cache = Path("data/cpi_cache.csv")
     # Check if a cache exists
-    if os.path.isfile(cpi_cache):
+    if cpi_cache.exists():
         with open(cpi_cache, "r") as f:
-            cpi = {int(a): float(b) for a, b in csv.reader(f)}
+            cpi = {
+                int(a): float(b)
+                for a, b in csv.reader(f)
+                if int(a) < d.year
+            }
         # TODO check if it is up to date
     else:
         # Build a new one
@@ -108,8 +118,26 @@ def get_cpi_coef_dict():
     return cpi_coef
 
 
+def get_movie_ids(d: date):
+    # TMDB publishes daily exports of its database freely available on the web
+    # it has an original title and id fields which interest us
+    json_path = Path(f"data/movie_ids_{d.strftime('%m-%d-%Y')}.json")
+
+    def dldc(url):
+        # Download and decompress file
+        with urllib.request.urlopen(url) as response:
+            json_path.write_bytes(gzip.decompress(response.read()))
+
+    if not json_path.exists():
+        url = f"https://files.tmdb.org/p/exports/movie_ids_{d.strftime('%m_%d_%Y')}.json.gz"
+        dldc(url)
+
+
 def main() -> None:
-    pass
+    # current_date = date.today()
+    # pinned for reproducibility
+    current_date = date(year=2026, month=12, day=22)
+    get_movie_ids(current_date)
 
 
 if __name__ == "__main__":
