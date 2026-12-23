@@ -3,8 +3,8 @@ import csv
 import sys
 import json
 import gzip
+import httpx
 import tempfile
-import requests
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -14,6 +14,20 @@ from dotenv import load_dotenv
 def init():
     load_dotenv()
     Path("data").mkdir(exist_ok=True)
+
+    tmdb_client = httpx.AsyncClient(
+        base_url="https://api.themoviedb.org/3",
+        params={"api_key": load_tmdb_key()},
+        timeout=10
+    )
+
+    fred_client = httpx.Client(
+        base_url="https://api.stlouisfed.org/fred/",
+        params={"api_key": load_fred_key()},
+        timeout=10
+    )
+
+    return tmdb_client, fred_client
 
 
 def load_tmdb_key():
@@ -36,42 +50,22 @@ def load_fred_key():
     return key
 
 
-def tmdb_api_call(url_path: str, api_key: str, params: dict = {}):
-    base = "https://api.themoviedb.org/3"
-
-    li = []
-    for i in params.items():
-        li.append("=".join(i))
-    params_str = "&".join(li)
-
-    url = base + url_path + "?" + params_str
-    try:
-        result = requests.get(
-            url, params={"api_key": api_key})  # , "language": "en-US"
-    except Exception as e:
-        print(e)
-        sys.exit(1)
-
-    return result
+def tmdb_api_call(client: httpx.AsyncClient, url_path: str, params: dict | None = None):
+    return client.get(url_path, params={**(params or {})})
 
 
-def fred_api_call(series_id: str, aggregation_method: str, api_key: str):
-    base = "https://api.stlouisfed.org/fred/series/observations"
-
-    url = base + "?series_id=" + series_id + "&frequency=a&aggregation_method=" + \
-        aggregation_method + "&file_type=json&api_key=" + api_key
-    try:
-        result = requests.get(url)
-    except Exception as e:
-        print(e)
-        sys.exit(1)
-
-    return result
+def fred_api_call(client: httpx.Client, series_id: str, aggregation_method: str):
+    return client.get("series/observations", params={
+        "series_id": series_id,
+        "frequency": "a",
+        "aggregation_method": aggregation_method,
+        "file_type": "json",
+    })
 
 
-def build_cpi_dict(api_key: str, d: date):
-    call = fred_api_call(series_id="CPIAUCNS",
-                         aggregation_method="avg", api_key=api_key)
+def build_cpi_dict(client: httpx.Client, d: date):
+    call = fred_api_call(client=client, series_id="CPIAUCNS",
+                         aggregation_method="avg")
     try:
         observations = call.json().get("observations")
     except Exception as e:
@@ -93,7 +87,7 @@ def build_cpi_dict(api_key: str, d: date):
     return cpi
 
 
-def get_cpi_coef_dict(d: date):
+def get_cpi_coef_dict(client: httpx.Client, d: date):
     cpi_cache = Path("data/cpi_cache.csv")
     # Check if a cache exists
     if cpi_cache.exists():
@@ -106,7 +100,7 @@ def get_cpi_coef_dict(d: date):
         # TODO check if it is up to date
     else:
         # Build a new one
-        cpi = build_cpi_dict(load_fred_key())
+        cpi = build_cpi_dict(client,  d)
 
         with open(cpi_cache, "w", newline="", encoding="UTF-8") as f:
             csv.writer(f).writerows(cpi.items())
@@ -153,11 +147,11 @@ def get_movie_ids(d: date):
 
 
 def main() -> None:
-    init()
+    tmdb_client, fred_client = init()
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
-    get_movie_ids(current_date)
+    print(get_cpi_coef_dict(fred_client, current_date))
 
 
 if __name__ == "__main__":
