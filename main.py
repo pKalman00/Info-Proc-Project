@@ -3,6 +3,7 @@ import csv
 import sys
 import json
 import gzip
+import tempfile
 import requests
 import urllib.request
 from datetime import date
@@ -34,7 +35,7 @@ def load_fred_key():
     return key
 
 
-def tmdb_api_call(path: str, params: dict, api_key: str):
+def tmdb_api_call(url_path: str, api_key: str, params: dict = {}):
     base = "https://api.themoviedb.org/3"
 
     li = []
@@ -42,7 +43,7 @@ def tmdb_api_call(path: str, params: dict, api_key: str):
         li.append("=".join(i))
     params_str = "&".join(li)
 
-    url = base + path + "?" + params_str
+    url = base + url_path + "?" + params_str
     try:
         result = requests.get(
             url, params={"api_key": api_key})  # , "language": "en-US"
@@ -95,7 +96,7 @@ def get_cpi_coef_dict(d: date):
     cpi_cache = Path("data/cpi_cache.csv")
     # Check if a cache exists
     if cpi_cache.exists():
-        with open(cpi_cache, "r") as f:
+        with open(cpi_cache, "r", encoding="UTF-8") as f:
             cpi = {
                 int(a): float(b)
                 for a, b in csv.reader(f)
@@ -106,7 +107,7 @@ def get_cpi_coef_dict(d: date):
         # Build a new one
         cpi = build_cpi_dict(load_fred_key())
 
-        with open(cpi_cache, "w", newline="") as f:
+        with open(cpi_cache, "w", newline="", encoding="UTF-8") as f:
             csv.writer(f).writerows(cpi.items())
 
     # convert the funny values to coefficients
@@ -131,6 +132,22 @@ def get_movie_ids(d: date):
     if not json_path.exists():
         url = f"https://files.tmdb.org/p/exports/movie_ids_{d.strftime('%m_%d_%Y')}.json.gz"
         dldc(url)
+
+    # Remove entries which aren't movies
+    def keep(line: str):
+        line = json.loads(line)
+        is_movie = not line["video"]
+        non_zero_popularity = line["popularity"] != 0.0
+        return is_movie and non_zero_popularity
+
+    with open(json_path, "r", encoding="UTF-8") as src, tempfile.NamedTemporaryFile("w", encoding="UTF-8", dir=json_path.parent, delete=False) as tmp:
+        for line in src:
+            if keep(line):
+                tmp.write(line)
+
+        tmp_path = Path(tmp.name)
+
+    tmp_path.replace(json_path)
 
 
 def main() -> None:
