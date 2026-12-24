@@ -3,12 +3,17 @@ import csv
 import sys
 import json
 import gzip
+import time
 import httpx
 import tempfile
 import urllib.request
 from datetime import date
 from pathlib import Path
 from dotenv import load_dotenv
+
+
+class FatalError(Exception):
+    """Errors that make further requests pointless"""
 
 
 def init():
@@ -50,30 +55,47 @@ def load_fred_key():
     return key
 
 
-# def tmdb_api_call(client: httpx.Client, url_path: str, params: dict | None = None):
-#     return client.get(url_path, params={**(params or {})})
+RETRYABLE = {429, 500, 502, 503, 504}
 
 
-def fred_api_call(client: httpx.Client, series_id: str, aggregation_method: str):
-    return client.get("series/observations", params={
-        "series_id": series_id,
+def get_with_retry(client: httpx.Client, url: str, *, max_retries: int = 4, **kwargs):
+    for attempt in range(max_retries + 1):
+        try:
+            r = client.get(url, **kwargs)
+        except httpx.TransportError:
+            if attempt == max_retries:
+                raise
+            wait = 2 ** attempt
+            time.sleep(wait)
+            continue
+
+        if r.status_code not in RETRYABLE or attempt == max_retries:
+            return r
+
+        wait = float(r.headers.get("Retry-After", 2 ** attempt))
+        time.sleep(wait)
+
+
+def fetch_observations(client: httpx.Client):
+    r = get_with_retry(client, "series/observations", params={
+        "series_id": "CPIAUCNS",
         "frequency": "a",
-        "aggregation_method": aggregation_method,
+        "aggregation_method": "avg",
         "file_type": "json",
     })
+    if r.status_code in (401, 403):
+        raise FatalError("FRED rejected the key")
+    body = r.json()
+    if "observations" not in body:
+        raise RuntimeError(f"FRED error: {body.get('error_message', body)}")
+    return body["observations"]
 
 
 def build_cpi_dict(client: httpx.Client, d: date):
-    call = fred_api_call(client=client, series_id="CPIAUCNS",
-                         aggregation_method="avg")
-    try:
-        observations = call.json().get("observations")
-    except Exception as e:
-        print(e)
-        sys.exit(1)
+    obs = fetch_observations(client=client)
 
     cpi = {}
-    for i in observations:
+    for i in obs:
         year = int(i["date"][:4])
         if year >= d.year:
             continue
@@ -97,10 +119,17 @@ def get_cpi_coef_dict(client: httpx.Client, d: date):
                 for a, b in csv.reader(f)
                 if int(a) < d.year
             }
-        # TODO check if it is up to date
+        # Check if it is up to date
+        if max(cpi.keys()) != d.year - 1:
+            # Build a new one
+            cpi = build_cpi_dict(client, d)
+
+            with open(cpi_cache, "w", newline="", encoding="UTF-8") as f:
+                csv.writer(f).writerows(cpi.items())
+
     else:
         # Build a new one
-        cpi = build_cpi_dict(client,  d)
+        cpi = build_cpi_dict(client, d)
 
         with open(cpi_cache, "w", newline="", encoding="UTF-8") as f:
             csv.writer(f).writerows(cpi.items())
@@ -149,12 +178,19 @@ def get_movie_ids(d: date):
 
 
 def fetch_movie(client: httpx.Client, id: int):
-    r = client.get(f"movie/{id}")
+    r = get_with_retry(client, f"movie/{id}")
+    if r.status_code in (401, 403):
+        raise FatalError("TMDB rejected the key")
+    if r.status_code == 404:
+        return None
     r.raise_for_status()
-    return r.json()
+    try:
+        return r.json()
+    except ValueError:
+        raise RuntimeError(f"TMDB sent non-JSON for movie {id}")
 
 
-def build_movie_dataset(client: httpx.Client, d: date):
+def build_movie_dataset(client: httpx.Client, fred_client: httpx.Client, d: date):
     ds = Path("data/movies.csv")
     processed = Path("data/processed_ids.txt")
     fields = ["id", "title", "genres", "release_year",
@@ -171,9 +207,11 @@ def build_movie_dataset(client: httpx.Client, d: date):
     else:
         ids = all_ids
 
-    cpi_coef_dict = get_cpi_coef_dict(client, d)
+    cpi_coef_dict = get_cpi_coef_dict(fred_client, d)
 
     def transform(response: dict):
+        if not response:
+            return None
         release_date = response.get("release_date") or ""
         if len(release_date) < 4:
             return None
@@ -201,11 +239,12 @@ def build_movie_dataset(client: httpx.Client, d: date):
 
         for id in tuple(ids)[:20]:
             transformed = transform(fetch_movie(client, id))
-            pf.write(f"{id}\n")
             if transformed is None:
+                pf.write(f"{id}\n")
                 continue
 
             writer.writerow(transformed)
+            pf.write(f"{id}\n")
             print(f"[{transformed['title']}] saved")
 
     return ds
@@ -217,7 +256,7 @@ def main() -> None:
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
 
-    build_movie_dataset(d=current_date, client=tmdb_client)
+    build_movie_dataset(d=current_date, client=tmdb_client, fred_client=fred_client)
 
     tmdb_client.close()
     fred_client.close()
