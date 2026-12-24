@@ -2,7 +2,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 
-def load_data(file_name):
+def load_data():
     movies = pd.read_csv("data/movies.csv")
     return movies
 
