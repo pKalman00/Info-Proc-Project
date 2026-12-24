@@ -83,7 +83,7 @@ def fetch_observations(client: httpx.Client):
         "aggregation_method": "avg",
         "file_type": "json",
     })
-    if r.status_code in (401, 403):
+    if r.status_code == 400:
         raise FatalError("FRED rejected the key")
     body = r.json()
     if "observations" not in body:
