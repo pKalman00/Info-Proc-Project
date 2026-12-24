@@ -172,9 +172,13 @@ def get_movie_ids(d: date):
     json_path = Path(f"data/movie_ids_{d.strftime('%m-%d-%Y')}.json")
 
     def dldc(url):
+        tmp = json_path.with_suffix(".part")
         # Download and decompress file
-        with urllib.request.urlopen(url) as response:
-            json_path.write_bytes(gzip.decompress(response.read()))
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = gzip.decompress(response.read())
+
+        tmp.write_bytes(data)
+        tmp.replace(json_path)
 
     if not json_path.exists():
         url = f"https://files.tmdb.org/p/exports/movie_ids_{d.strftime('%m_%d_%Y')}.json.gz"
@@ -256,19 +260,19 @@ def build_movie_dataset(tmdb_client: httpx.AsyncClient, limiter: AsyncLimiter, f
 
     write_header = not ds.exists() or ds.stat().st_size == 0
 
-    with open(ds, "a", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
+    with open(ds, "a", newline="", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
         writer = csv.DictWriter(dsf, fieldnames=fields)
         if write_header:
             writer.writeheader()
 
-        asyncio.run(async_run(ids, cpi_coef_dict, d, writer,
+        asyncio.run(async_run(ids, cpi_coef_dict, d, writer, dsf,
                     pf, client=tmdb_client, limiter=limiter))
 
     return ds
 
 
-async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, pf, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 10):
-    batch = tuple(ids)[:200]  # FOR TESTING ONLY
+async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, dsf, pf, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 10):
+    batch = tuple(ids)[:20000]  # FOR TESTING ONLY
     ids_q, results_q = asyncio.Queue(), asyncio.Queue()
     # for movie_id in ids:
     for movie_id in batch:  # FOR TESTING ONLY
@@ -286,11 +290,16 @@ async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWrit
             if err is not None:
                 print(f"{movie_id} failed: {err!r}")
                 continue
-            transformed = transform(data, cpi_coef_dict, d)
+            try:
+                transformed = transform(data, cpi_coef_dict, d)
+            except Exception:
+                continue
             if transformed is not None:
                 writer.writerow(transformed)
+                dsf.flush()
                 print(f"[{transformed['title']}] saved")
             pf.write(f"{movie_id}\n")
+            pf.flush()
     finally:
         for w in workers:
             w.cancel()
