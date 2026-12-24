@@ -5,8 +5,10 @@ import json
 import gzip
 import time
 import httpx
+import asyncio
 import tempfile
 import urllib.request
+from aiolimiter import AsyncLimiter
 from datetime import date
 from pathlib import Path
 from dotenv import load_dotenv
@@ -20,19 +22,22 @@ def init():
     load_dotenv()
     Path("data").mkdir(exist_ok=True)
 
-    tmdb_client = httpx.Client(
+    tmdb_client = httpx.AsyncClient(
         base_url="https://api.themoviedb.org/3",
         params={"api_key": load_tmdb_key()},
-        timeout=10
+        timeout=10,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
     )
+
+    limiter = AsyncLimiter(max_rate=37, time_period=1)
 
     fred_client = httpx.Client(
         base_url="https://api.stlouisfed.org/fred/",
         params={"api_key": load_fred_key()},
-        timeout=10
+        timeout=10,
     )
 
-    return tmdb_client, fred_client
+    return tmdb_client, limiter, fred_client
 
 
 def load_tmdb_key():
@@ -74,6 +79,24 @@ def get_with_retry(client: httpx.Client, url: str, *, max_retries: int = 4, **kw
 
         wait = float(r.headers.get("Retry-After", 2 ** attempt))
         time.sleep(wait)
+
+
+async def async_get_with_retry(client: httpx.AsyncClient, limiter: AsyncLimiter, url: str, *, max_retries: int = 4, **kwargs):
+    for attempt in range(max_retries + 1):
+        backoff = 2 ** attempt
+        try:
+            async with limiter:
+                r = await client.get(url, **kwargs)
+        except httpx.TransportError:
+            if attempt == max_retries:
+                raise
+            await asyncio.sleep(backoff)
+            continue
+
+        if r.status_code not in RETRYABLE or attempt == max_retries:
+            return r
+
+        await asyncio.sleep(float(r.headers.get("Retry-After", backoff)))
 
 
 def fetch_observations(client: httpx.Client):
@@ -177,8 +200,8 @@ def get_movie_ids(d: date):
     return json_path
 
 
-def fetch_movie(client: httpx.Client, id: int):
-    r = get_with_retry(client, f"movie/{id}")
+async def async_fetch_movie(client: httpx.AsyncClient, limiter: AsyncLimiter, id: int):
+    r = await async_get_with_retry(client, limiter, f"movie/{id}")
     if r.status_code in (401, 403):
         raise FatalError("TMDB rejected the key")
     if r.status_code == 404:
@@ -190,7 +213,29 @@ def fetch_movie(client: httpx.Client, id: int):
         raise RuntimeError(f"TMDB sent non-JSON for movie {id}")
 
 
-def build_movie_dataset(client: httpx.Client, fred_client: httpx.Client, d: date):
+def transform(response: dict, cpi_coef_dict: dict, d: date):
+    if not response:
+        return None
+    release_date = response.get("release_date") or ""
+    if len(release_date) < 4:
+        return None
+    release_year = int(release_date[:4])
+    if release_year > d.year - 1 or release_year < 1913:
+        return None
+
+    return {
+        "id": response["id"],
+        "title": response["title"],
+        "genres": "|".join([genre["name"] for genre in response["genres"]]),
+        "release_year": release_year,
+        "vote_avg": response["vote_average"],
+        "vote_count": response["vote_count"],
+        "budget": round(response["budget"] * cpi_coef_dict[release_year]) if response["budget"] > 0 else None,
+        "revenue": round(response["revenue"] * cpi_coef_dict[release_year]) if response["revenue"] > 0 else None,
+    }
+
+
+def build_movie_dataset(tmdb_client: httpx.AsyncClient, limiter: AsyncLimiter, fred_client: httpx.Client, d: date):
     ds = Path("data/movies.csv")
     processed = Path("data/processed_ids.txt")
     fields = ["id", "title", "genres", "release_year",
@@ -209,27 +254,6 @@ def build_movie_dataset(client: httpx.Client, fred_client: httpx.Client, d: date
 
     cpi_coef_dict = get_cpi_coef_dict(fred_client, d)
 
-    def transform(response: dict):
-        if not response:
-            return None
-        release_date = response.get("release_date") or ""
-        if len(release_date) < 4:
-            return None
-        release_year = int(release_date[:4])
-        if release_year > d.year - 1 or release_year < 1913:
-            return None
-
-        return {
-            "id": response["id"],
-            "title": response["title"],
-            "genres": "|".join([genre["name"] for genre in response["genres"]]),
-            "release_year": release_year,
-            "vote_avg": response["vote_average"],
-            "vote_count": response["vote_count"],
-            "budget": round(response["budget"] * cpi_coef_dict[release_year]) if response["budget"] > 0 else None,
-            "revenue": round(response["revenue"] * cpi_coef_dict[release_year]) if response["revenue"] > 0 else None,
-        }
-
     write_header = not ds.exists() or ds.stat().st_size == 0
 
     with open(ds, "a", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
@@ -237,28 +261,61 @@ def build_movie_dataset(client: httpx.Client, fred_client: httpx.Client, d: date
         if write_header:
             writer.writeheader()
 
-        for id in tuple(ids)[:20]:
-            transformed = transform(fetch_movie(client, id))
-            if transformed is None:
-                pf.write(f"{id}\n")
-                continue
-
-            writer.writerow(transformed)
-            pf.write(f"{id}\n")
-            print(f"[{transformed['title']}] saved")
+        asyncio.run(async_run(ids, cpi_coef_dict, d, writer,
+                    pf, client=tmdb_client, limiter=limiter))
 
     return ds
 
 
+async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, pf, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 10):
+    batch = tuple(ids)[:200]  # FOR TESTING ONLY
+    ids_q, results_q = asyncio.Queue(), asyncio.Queue()
+    # for movie_id in ids:
+    for movie_id in batch:  # FOR TESTING ONLY
+        ids_q.put_nowait(movie_id)
+
+    workers = [asyncio.create_task(
+        worker(client, limiter, ids_q, results_q)) for _ in range(num_workers)]
+
+    try:
+        # for _ in range(len(ids)):
+        for _ in range(len(batch)):  # FOR TESTING ONLY
+            movie_id, data, err = await results_q.get()
+            if isinstance(err, FatalError):
+                raise err
+            if err is not None:
+                print(f"{movie_id} failed: {err!r}")
+                continue
+            transformed = transform(data, cpi_coef_dict, d)
+            if transformed is not None:
+                writer.writerow(transformed)
+                print(f"[{transformed['title']}] saved")
+            pf.write(f"{movie_id}\n")
+    finally:
+        for w in workers:
+            w.cancel()
+        await client.aclose()
+
+
+async def worker(client: httpx.AsyncClient, limiter: AsyncLimiter, ids_q: asyncio.Queue, results_q: asyncio.Queue):
+    while True:
+        movie_id = await ids_q.get()
+        try:
+            data = await async_fetch_movie(client, limiter, movie_id)
+            await results_q.put((movie_id, data, None))
+        except Exception as e:
+            await results_q.put((movie_id, None, e))
+
+
 def main() -> None:
-    tmdb_client, fred_client = init()
+    tmdb_client, limiter, fred_client = init()
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
 
-    build_movie_dataset(d=current_date, client=tmdb_client, fred_client=fred_client)
+    build_movie_dataset(d=current_date, tmdb_client=tmdb_client, limiter=limiter,
+                        fred_client=fred_client)
 
-    tmdb_client.close()
     fred_client.close()
 
 
