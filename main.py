@@ -221,7 +221,7 @@ def build_movie_dataset(client: httpx.Client, fred_client: httpx.Client, d: date
 
         return {
             "id": response["id"],
-            "title": response["original_title"],
+            "title": response["title"],
             "genres": "|".join([genre["name"] for genre in response["genres"]]),
             "release_year": release_year,
             "vote_avg": response["vote_average"],
