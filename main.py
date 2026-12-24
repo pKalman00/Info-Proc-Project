@@ -156,19 +156,18 @@ def fetch_movie(client: httpx.Client, id: int):
 
 def build_movie_dataset(client: httpx.Client, d: date):
     ds = Path("data/movies.csv")
+    processed = Path("data/processed_ids.txt")
     fields = ["id", "title", "genres", "release_year",
               "vote_avg", "vote_count", "budget", "revenue"]
     all_ids = set()
-    with open(get_movie_ids(d), "r", encoding="UTF-8") as f:
-        for i in f:
+    with open(get_movie_ids(d), "r", encoding="UTF-8") as dsf:
+        for i in dsf:
             all_ids.add(int(json.loads(i)["id"]))
 
-    if ds.exists():
-        with open(ds, "r", encoding="UTF-8") as f:
-            reader = csv.DictReader(f)
-            saved = {int(row["id"]) for row in reader}
-
-        ids = all_ids - saved
+    if processed.exists():
+        with open(processed, "r", encoding="UTF-8") as dsf:
+            processed_ids = {int(x) for x in dsf if x.strip()}
+        ids = all_ids - processed_ids
     else:
         ids = all_ids
 
@@ -195,13 +194,14 @@ def build_movie_dataset(client: httpx.Client, d: date):
 
     write_header = not ds.exists() or ds.stat().st_size == 0
 
-    with open(ds, "a", encoding="UTF-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+    with open(ds, "a", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
+        writer = csv.DictWriter(dsf, fieldnames=fields)
         if write_header:
             writer.writeheader()
 
         for id in tuple(ids)[:20]:
             transformed = transform(fetch_movie(client, id))
+            pf.write(f"{id}\n")
             if transformed is None:
                 continue
 
@@ -217,7 +217,7 @@ def main() -> None:
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
 
-    print(build_movie_dataset(d=current_date, client=tmdb_client))
+    build_movie_dataset(d=current_date, client=tmdb_client)
 
     tmdb_client.close()
     fred_client.close()
