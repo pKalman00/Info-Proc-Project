@@ -7,7 +7,6 @@ import time
 import httpx
 import asyncio
 import logging
-import tempfile
 import urllib.request
 from collections import Counter
 from aiolimiter import AsyncLimiter
@@ -367,16 +366,16 @@ def build_movie_dataset(fred_client: httpx.Client, d: date):
     log.info("Appending to %s (header: %s)", ds, write_header)
 
     tmdb_client, limiter = make_tmdb_client()
-    with open(ds, "a", newline="", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
+    with open(ds, "a", newline="", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf, gzip.open("data/tmdb_movies_raw.jsonl.gz", "at", encoding="UTF-8") as raw_f:
         writer = csv.DictWriter(dsf, fieldnames=fields)
         if write_header:
             writer.writeheader()
 
         return asyncio.run(async_run(ids, cpi_coef_dict, d, writer, dsf,
-                                     pf, client=tmdb_client, limiter=limiter))
+                                     pf, raw_f, client=tmdb_client, limiter=limiter))
 
 
-async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, dsf, pf, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 20):
+async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, dsf, pf, raw_f, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 20):
     batch = tuple(ids)
     total = len(batch)
     log.info("Queuing %d ids for %d workers", total, num_workers)
@@ -423,6 +422,9 @@ async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWrit
                 log.error("movie %s: fetch failed, NOT marked as processed "
                           "(will retry next run): %r", movie_id, err)
                 continue
+
+            raw_f.write(json.dumps(data, ensure_ascii=False) + "\n")
+            raw_f.flush()
 
             last_success = time.monotonic()
 
