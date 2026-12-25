@@ -252,29 +252,27 @@ def get_cpi_coef_dict(client: httpx.Client, d: date):
 def get_movie_ids(d: date):
     # TMDB publishes daily exports of its database freely available on the web
     # it has an original title and id fields which interest us
-    json_path = Path(f"data/movie_ids_{d.strftime('%m-%d-%Y')}.json")
+    dstr = d.strftime('%m-%d-%Y')
+    gz_path = Path(f"data/movie_ids_{dstr}.json.gz")
+    filtered_path = Path(f"data/movie_ids_{dstr}.json")
 
-    def dldc(url):
+    if not filtered_path.exists():
+        url = f"https://files.tmdb.org/p/exports/movie_ids_{dstr}.json.gz"
         log.info("Downloading TMDB export from %s", url)
-        tmp = json_path.with_suffix(".part")
-        # Download and decompress file
         with urllib.request.urlopen(url, timeout=60) as response:
-            data = gzip.decompress(response.read())
-
-        tmp.write_bytes(data)
-        tmp.replace(json_path)
-        log.info("Export saved to %s (%.1f MB)", json_path, len(data) / 1e6)
-
-    if not json_path.exists():
-        url = f"https://files.tmdb.org/p/exports/movie_ids_{d.strftime('%m_%d_%Y')}.json.gz"
-        dldc(url)
+            data = response.read()
+        tmp_gz = gz_path.with_suffix(".part")
+        tmp_gz.write_bytes(data)
+        tmp_gz.replace(filtered_path)
+        log.info("Export saved to %s (%.1f MB)", gz_path, len(data) / 1e6)
     else:
-        log.info("Using existing export %s", json_path)
+        log.info("Using existing export %s", filtered_path)
 
     # Remove entries which aren't movies or likely wouldn't provide useful
     # information to the dataset
     stats = Counter()
-    with open(json_path, "r", encoding="UTF-8") as src, tempfile.NamedTemporaryFile("w", encoding="UTF-8", dir=json_path.parent, delete=False) as tmp:
+    tmp_flt = filtered_path.with_suffix(".part")
+    with gzip.open(gz_path, "rt", encoding="UTF-8") as src, open(tmp_flt, "w", encoding="UTF-8") as dst:
         for line in src:
             stats["total"] += 1
             entry = json.loads(line)
@@ -283,12 +281,11 @@ def get_movie_ids(d: date):
             elif entry["popularity"] == 0.0:
                 stats["dropped_zero_popularity"] += 1
             else:
-                tmp.write(line)
+                dst.write(line)
                 stats["kept"] += 1
 
-        tmp_path = Path(tmp.name)
+    tmp_flt.replace(filtered_path)
 
-    tmp_path.replace(json_path)
     log.info(
         "Export filtered: %d total, %d kept, %d dropped (video), "
         "%d dropped (zero popularity)",
@@ -296,7 +293,7 @@ def get_movie_ids(d: date):
         stats["dropped_zero_popularity"],
     )
 
-    return json_path
+    return filtered_path
 
 
 async def async_fetch_movie(client: httpx.AsyncClient, limiter: AsyncLimiter, id: int):
