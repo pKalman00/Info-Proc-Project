@@ -22,6 +22,32 @@ class FatalError(Exception):
     """Errors that make further requests pointless"""
 
 
+class PermanentError(Exception):
+    """Errors that will be the same on every retry"""
+
+
+class Pause:
+    def __init__(self):
+        self._until = 0.0
+
+    def hold(self, seconds: float):
+        self._until = max(self._until, time.monotonic() + seconds)
+
+    async def wait(self):
+        while (remaining := self._until - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
+
+
+pause = Pause()
+
+
+def retry_after_seconds(r: httpx.Response, default: float):
+    try:
+        return float(r.headers.get("Retry-After", default))
+    except ValueError:
+        return default
+
+
 def setup_logging(log_dir: Path = Path("logs")) -> Path:
     log_dir.mkdir(exist_ok=True)
     log_file = log_dir / f"build_{datetime.now():%Y-%m-%d_%H-%M-%S}.log"
@@ -49,30 +75,32 @@ def init():
     load_dotenv()
     Path("data").mkdir(exist_ok=True)
 
-    tmdb_client = httpx.AsyncClient(
-        base_url="https://api.themoviedb.org/3",
-        params={"api_key": load_tmdb_key()},
-        timeout=10,
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
-    )
-
-    limiter = AsyncLimiter(max_rate=37, time_period=1)
-
     fred_client = httpx.Client(
         base_url="https://api.stlouisfed.org/fred/",
         params={"api_key": load_fred_key()},
         timeout=10,
     )
 
-    return tmdb_client, limiter, fred_client
+    return fred_client
+
+
+def make_tmdb_client():
+    client = httpx.AsyncClient(
+        base_url="https://api.themoviedb.org/3",
+        params={"api_key": load_tmdb_key()},
+        timeout=10,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=20),
+    )
+
+    return client, AsyncLimiter(max_rate=37, time_period=1)
 
 
 def load_tmdb_key():
     try:
         key = os.environ["TMDB_API_KEY"]
     except KeyError:
-        print("ERROR: TMDB_API_KEY is missing from .env")
-        sys.exit(1)
+        log.error("TMDB_API_KEY is missing from .env")
+        sys.exit(EXIT_CONFIG)
 
     return key
 
@@ -81,8 +109,8 @@ def load_fred_key():
     try:
         key = os.environ["FRED_API_KEY"]
     except KeyError:
-        print("ERROR: FRED_API_KEY is missing from .env")
-        sys.exit(1)
+        log.error("FRED_API_KEY is missing from .env")
+        sys.exit(EXIT_CONFIG)
 
     return key
 
@@ -96,41 +124,51 @@ def get_with_retry(client: httpx.Client, url: str, *, max_retries: int = 4, **kw
             r = client.get(url, **kwargs)
         except httpx.TransportError as e:
             if attempt == max_retries:
-                log.error("GET %s failed after %d attempts: %r", url, attempt + 1, e)
+                log.error("GET %s failed after %d attempts: %r",
+                          url, attempt + 1, e)
                 raise
             wait = 2 ** attempt
-            log.warning("GET %s transport error %r, retrying in %ss", url, e, wait)
+            log.warning(
+                "GET %s transport error %r, retrying in %ss", url, e, wait)
             time.sleep(wait)
             continue
 
         if r.status_code not in RETRYABLE or attempt == max_retries:
             return r
 
-        wait = float(r.headers.get("Retry-After", 2 ** attempt))
-        log.warning("GET %s returned HTTP %d, retrying in %ss", url, r.status_code, wait)
+        wait = retry_after_seconds(r, 2 ** attempt)
+        log.warning("GET %s returned HTTP %d, retrying in %ss",
+                    url, r.status_code, wait)
         time.sleep(wait)
 
 
 async def async_get_with_retry(client: httpx.AsyncClient, limiter: AsyncLimiter, url: str, *, max_retries: int = 4, **kwargs):
     for attempt in range(max_retries + 1):
         backoff = 2 ** attempt
+        await pause.wait()
         try:
             async with limiter:
                 r = await client.get(url, **kwargs)
         except httpx.TransportError as e:
             if attempt == max_retries:
-                log.error("GET %s failed after %d attempts: %r", url, attempt + 1, e)
+                log.error("GET %s failed after %d attempts: %r",
+                          url, attempt + 1, e)
                 raise
-            log.warning("GET %s transport error %r, retrying in %ss", url, e, backoff)
+            log.warning(
+                "GET %s transport error %r, retrying in %ss", url, e, backoff)
             await asyncio.sleep(backoff)
             continue
 
         if r.status_code not in RETRYABLE or attempt == max_retries:
             return r
 
-        wait = float(r.headers.get("Retry-After", backoff))
-        log.warning("GET %s returned HTTP %d, retrying in %ss", url, r.status_code, wait)
-        await asyncio.sleep(wait)
+        wait = min(retry_after_seconds(r, backoff), 300)
+        log.warning("GET %s returned HTTP %d, retrying in %ss",
+                    url, r.status_code, wait)
+        if r.status_code == 429:
+            pause.hold(wait)
+        else:
+            await asyncio.sleep(wait)
 
 
 def fetch_observations(client: httpx.Client):
@@ -163,7 +201,8 @@ def build_cpi_dict(client: httpx.Client, d: date):
             value = float(i["value"])
         except ValueError:
             # print(f"Skipping {year}")
-            log.debug("CPI year %d has no value (%r), skipped", year, i["value"])
+            log.debug("CPI year %d has no value (%r), skipped",
+                      year, i["value"])
             continue
         cpi[year] = value
 
@@ -266,7 +305,10 @@ async def async_fetch_movie(client: httpx.AsyncClient, limiter: AsyncLimiter, id
         raise FatalError("TMDB rejected the key")
     if r.status_code == 404:
         return None
-    r.raise_for_status()
+    if r.status_code in (408, 429) or r.status_code >= 500:
+        raise RuntimeError(f"HTTP {r.status_code} for movie {id}")
+    if r.status_code >= 400:
+        raise PermanentError(f"HTTP {r.status_code} for movie {id}")
     try:
         return r.json()
     except ValueError:
@@ -295,15 +337,17 @@ def transform(response: dict, cpi_coef_dict: dict, d: date):
         "vote_count": response["vote_count"],
         "budget": round(response["budget"] * cpi_coef_dict[release_year]) if response["budget"] > 0 else None,
         "revenue": round(response["revenue"] * cpi_coef_dict[release_year]) if response["revenue"] > 0 else None,
+        "budget_pre_transform": response["budget"],
+        "revenue_pre_transform": response["revenue"],
     }
     return row, None
 
 
-def build_movie_dataset(tmdb_client: httpx.AsyncClient, limiter: AsyncLimiter, fred_client: httpx.Client, d: date):
+def build_movie_dataset(fred_client: httpx.Client, d: date):
     ds = Path("data/movies.csv")
     processed = Path("data/processed_ids.txt")
-    fields = ["id", "title", "genres", "release_year",
-              "vote_avg", "vote_count", "budget", "revenue"]
+    fields = ["id", "title", "genres", "release_year", "vote_avg", "vote_count",
+              "budget", "revenue", "budget_pre_transform", "revenue_pre_transform"]
     all_ids = set()
     with open(get_movie_ids(d), "r", encoding="UTF-8") as dsf:
         for i in dsf:
@@ -325,67 +369,85 @@ def build_movie_dataset(tmdb_client: httpx.AsyncClient, limiter: AsyncLimiter, f
     write_header = not ds.exists() or ds.stat().st_size == 0
     log.info("Appending to %s (header: %s)", ds, write_header)
 
+    tmdb_client, limiter = make_tmdb_client()
     with open(ds, "a", newline="", encoding="UTF-8") as dsf, open(processed, "a", encoding="UTF-8") as pf:
         writer = csv.DictWriter(dsf, fieldnames=fields)
         if write_header:
             writer.writeheader()
 
-        asyncio.run(async_run(ids, cpi_coef_dict, d, writer, dsf,
-                    pf, client=tmdb_client, limiter=limiter))
-
-    return ds
+        return asyncio.run(async_run(ids, cpi_coef_dict, d, writer, dsf,
+                                     pf, client=tmdb_client, limiter=limiter))
 
 
 async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWriter, dsf, pf, *, client: httpx.AsyncClient, limiter: AsyncLimiter, num_workers: int = 20):
-    batch = tuple(ids)[:20000]  # FOR TESTING ONLY
+    batch = tuple(ids)
     total = len(batch)
     log.info("Queuing %d ids for %d workers", total, num_workers)
 
     ids_q, results_q = asyncio.Queue(), asyncio.Queue()
-    for movie_id in batch:  # FOR TESTING ONLY
+    for movie_id in batch:
         ids_q.put_nowait(movie_id)
 
     workers = [asyncio.create_task(
         worker(client, limiter, ids_q, results_q)) for _ in range(num_workers)]
 
+    t0 = last_success = time.monotonic()
     stats = Counter()
     try:
-        for done in range(1, total + 1):  # FOR TESTING ONLY
+        for done in range(1, total + 1):
             movie_id, data, err = await results_q.get()
 
             if done % 10000 == 0 or done == total:
-                log.info("progress %d/%d | saved=%d skipped=%d failed=%d",
-                         done, total, stats["saved"], stats["skipped"],
-                         stats["failed"])
+                rate = done / (time.monotonic() - t0)
+                eta = (total - done) / rate / 3600
+                log.info("progress %d/%d | %.1f/s | ETA %.1fh | saved=%d skipped=%d failed=%d",
+                         done, total, rate, eta, stats["saved"], stats["skipped"], stats["failed"])
 
             if isinstance(err, FatalError):
                 stats["failed"] += 1
-                log.critical("movie %s: fatal error, stopping: %s", movie_id, err)
+                log.critical(
+                    "movie %s: fatal error, stopping: %s", movie_id, err)
                 raise err
+
+            if isinstance(err, PermanentError):
+                # Retrying won't help, so mark it done and move on
+                last_success = time.monotonic()
+                stats["skipped"] += 1
+                log.warning("movie %s: %s, marking processed", movie_id, err)
+                pf.write(f"{movie_id}\n")
+                pf.flush()
+                continue
 
             if err is not None:
                 stats["failed"] += 1
-                log.error("movie %s: fetch failed, NOT marked processed "
+                if time.monotonic() - last_success > 300:  # 300s = 5min
+                    raise RuntimeError(
+                        "no successful fetch in 5 min, network or API is probably down")
+                log.error("movie %s: fetch failed, NOT marked as processed "
                           "(will retry next run): %r", movie_id, err)
                 continue
+
+            last_success = time.monotonic()
 
             try:
                 row, reason = transform(data, cpi_coef_dict, d)
             except Exception:
-                stats["failed"] += 1
-                log.exception("movie %s: transform crashed, NOT marked "
-                              "processed (will retry next run)", movie_id)
+                stats["skipped"] += 1
+                log.exception(
+                    "movie %s: transform crashed, marking as processed", movie_id)
+                pf.write(f"{movie_id}\n")
+                pf.flush()
                 continue
 
             if row is None:
                 stats["skipped"] += 1
-                log.info("movie %s skipped: %s", movie_id, reason)
+                log.debug("movie %s skipped: %s", movie_id, reason)
             else:
                 stats["saved"] += 1
                 writer.writerow(row)
                 dsf.flush()
-                log.info("movie %s saved: %r (%d)", movie_id, row["title"],
-                         row["release_year"])
+                log.debug("movie %s saved: %r (%d)", movie_id, row["title"],
+                          row["release_year"])
 
             # Skipped movies are marked processed so later runs ignore them
             pf.write(f"{movie_id}\n")
@@ -396,6 +458,8 @@ async def async_run(ids: set, cpi_coef_dict: dict, d: date, writer: csv.DictWrit
         await client.aclose()
         log.info("run summary: saved=%d skipped=%d failed=%d",
                  stats["saved"], stats["skipped"], stats["failed"])
+
+    return stats["failed"]
 
 
 async def worker(client: httpx.AsyncClient, limiter: AsyncLimiter, ids_q: asyncio.Queue, results_q: asyncio.Queue):
@@ -408,27 +472,74 @@ async def worker(client: httpx.AsyncClient, limiter: AsyncLimiter, ids_q: asynci
             await results_q.put((movie_id, None, e))
 
 
-def main() -> None:
+MAX_STALLED_PASSES = 12
+
+
+def count_processed():
+    p = Path("data/processed_ids.txt")
+    if not p.exists():
+        return 0
+    with open(p, "r", encoding="UTF-8") as f:
+        return sum(1 for _ in f)
+
+
+# Exit codes, according to a unix standard
+EXIT_OK = 0
+EXIT_GAVE_UP = 75       # EX_TEMPFAIL: transient failure, rerun later
+EXIT_CONFIG = 78        # EX_CONFIG: bad or missing key
+EXIT_INTERRUPTED = 130  # 128 + SIGINT(2), the usual shell convention
+
+
+def main():
     log_file = setup_logging()
     log.info("Logging to %s", log_file)
 
-    tmdb_client, limiter, fred_client = init()
+    fred_client = init()
     # current_date = date.today()
     # pinned for reproducibility
     current_date = date(year=2026, month=12, day=22)
 
+    stalled = 0
+
     try:
-        build_movie_dataset(d=current_date, tmdb_client=tmdb_client,
-                            limiter=limiter, fred_client=fred_client)
-    except FatalError as e:
-        log.critical("Run aborted: %s", e)
-    except Exception:
-        log.exception("Run crashed with an unexpected error")
-        raise
+        while stalled < MAX_STALLED_PASSES:
+            before = count_processed()
+            try:
+                failed = build_movie_dataset(
+                    d=current_date, fred_client=fred_client)
+                if failed == 0:
+                    log.info("Run finished cleanly")
+                    return EXIT_OK
+                log.warning("%d ids failed this pass, will retry", failed)
+            except FatalError as e:
+                log.critical("Run aborted: %s", e)
+                return EXIT_CONFIG
+            except Exception:
+                log.exception("Pass crashed")
+
+            if count_processed() > before:
+                stalled = 0
+            else:
+                stalled += 1
+                log.warning("%d/%d passes in a row without progress",
+                            stalled, MAX_STALLED_PASSES)
+
+            if stalled >= MAX_STALLED_PASSES:
+                break
+
+            wait = min(60 * 2 ** stalled, 300)
+            log.info("next pass in %ds", wait)
+            time.sleep(wait)
+
+        log.critical("Giving up: no progress in %d passes", stalled)
+        return EXIT_GAVE_UP
     finally:
         fred_client.close()
-        log.info("Run finished")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        log.warning("Interrupted by user; progress is saved, rerun to resume")
+        sys.exit(EXIT_INTERRUPTED)
