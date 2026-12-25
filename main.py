@@ -252,21 +252,21 @@ def get_cpi_coef_dict(client: httpx.Client, d: date):
 def get_movie_ids(d: date):
     # TMDB publishes daily exports of its database freely available on the web
     # it has an original title and id fields which interest us
-    dstr = d.strftime('%m-%d-%Y')
+    dstr = d.strftime('%m_%d_%Y')
     gz_path = Path(f"data/movie_ids_{dstr}.json.gz")
     filtered_path = Path(f"data/movie_ids_{dstr}.json")
 
-    if not filtered_path.exists():
+    if not gz_path.exists():
         url = f"https://files.tmdb.org/p/exports/movie_ids_{dstr}.json.gz"
         log.info("Downloading TMDB export from %s", url)
         with urllib.request.urlopen(url, timeout=60) as response:
             data = response.read()
         tmp_gz = gz_path.with_suffix(".part")
         tmp_gz.write_bytes(data)
-        tmp_gz.replace(filtered_path)
+        tmp_gz.replace(gz_path)
         log.info("Export saved to %s (%.1f MB)", gz_path, len(data) / 1e6)
     else:
-        log.info("Using existing export %s", filtered_path)
+        log.info("Using existing export %s", gz_path)
 
     # Remove entries which aren't movies or likely wouldn't provide useful
     # information to the dataset
