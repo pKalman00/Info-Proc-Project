@@ -147,9 +147,19 @@ def rating_histogram(movies):
 
 def votes_vs_rating(movies):
     plt.figure("Vote count vs rating")
-    plt.scatter(movies["vote_count"], movies["vote_avg"], alpha=0.2)
+    plt.scatter(movies["vote_count"], movies["vote_avg"], alpha=0.1)
     plt.title("Vote count vs rating")
     plt.xlabel("Vote count")
+    plt.ylabel("Average vote")
+    plt.show()
+
+
+def votes_vs_rating_log(movies):
+    plt.figure("Vote count vs rating")
+    plt.scatter(movies["vote_count"], movies["vote_avg"], alpha=0.1)
+    plt.title("Vote count vs rating")
+    plt.xscale("log")
+    plt.xlabel("Vote count (log scale)")
     plt.ylabel("Average vote")
     plt.show()
 
@@ -174,8 +184,9 @@ def main():
     median_rating_per_year(rated)
     ratings_by_genre(rated)
     genre_heatmap(movies)
-    rating_histogram(money_movies(movies))
+    rating_histogram(money_movies(rated))
     votes_vs_rating(rated)
+    votes_vs_rating_log(rated)
     movies_per_year(movies)
 
 
